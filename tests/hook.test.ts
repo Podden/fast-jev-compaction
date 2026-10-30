@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   compactSession,
+  completionText,
   condenseErrorLines,
   decisionLog,
   decisionLogLines,
@@ -189,7 +190,7 @@ describe('compactSession', () => {
     const requests: { model: string; system?: string; prompt: string }[] = [];
     const complete = async (request: { model: string; system?: string; prompt: string }) => {
       requests.push(request);
-      return '- FAIL b.test.ts: expected 2 to be 3\n';
+      return { isAnswered: true, text: '- FAIL b.test.ts: expected 2 to be 3\n', usage: {} };
     };
     const config = {
       ...resolveHookConfig({
@@ -206,6 +207,18 @@ describe('compactSession', () => {
     expect(requests.map((r) => r.model)).toEqual(['haiku', 'haiku']);
     expect(requests[0]!.system).toContain('You compact a coding assistant conversation');
     expect(requests[1]!.prompt).toContain('FAIL b.test.ts');
+  });
+
+  it('reads both reply shapes of $.model.complete and names why one went unanswered', () => {
+    expect(completionText('- a')).toBe('- a');
+    expect(completionText({ isAnswered: true, text: '- b', usage: {} })).toBe('- b');
+    expect(() =>
+      completionText({ isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: {} }),
+    ).toThrow('$.model.complete not answered: api-error (HTTP 529): overloaded');
+    expect(() => completionText({ isAnswered: false, reason: 'aborted', usage: {} })).toThrow(
+      '$.model.complete not answered: aborted',
+    );
+    expect(() => completionText(undefined)).toThrow(/unknown shape/);
   });
 
   it('names each condenser failure with its count', async () => {

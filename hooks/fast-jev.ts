@@ -62,13 +62,30 @@ export type HookConfig = CompactOptions & {
   condenseClaudeModel?: string;
 };
 
-/** The shape of `$.model.complete`. */
+/**
+ * The shape of `$.model.complete`. Up to 2.1.274 it resolved to the reply's
+ * text; later hosts resolve `{ isAnswered: true, text }` or
+ * `{ isAnswered: false, reason, status?, error? }`.
+ */
 export type ModelComplete = (request: {
   model: string;
   prompt: string;
   system?: string;
   maxTokens?: number;
-}) => Promise<string>;
+}) => Promise<unknown>;
+
+/** The reply's text from either shape of `$.model.complete`; throws on an unanswered or unknown reply. */
+export function completionText(reply: unknown): string {
+  if (typeof reply === 'string') return reply;
+  const r = reply as { isAnswered?: unknown; text?: unknown; reason?: unknown; status?: unknown; error?: unknown };
+  if (r && r.isAnswered === true && typeof r.text === 'string') return r.text;
+  if (r && r.isAnswered === false) {
+    const status = r.status === undefined || r.status === null ? '' : ` (HTTP ${String(r.status)})`;
+    const error = r.error === undefined ? '' : `: ${String(r.error)}`;
+    throw new Error(`$.model.complete not answered: ${String(r.reason)}${status}${error}`);
+  }
+  throw new Error('$.model.complete returned an unknown shape');
+}
 
 function optionNumber(options: PluginOptions, key: string, fallback: number): number {
   const value = options[key];
@@ -212,8 +229,8 @@ export function llmCondenser(fetchFn: HookFetch, url: string, model: string): Ep
 export function claudeCondenser(complete: ModelComplete, model: string): EpisodeCondenser {
   return {
     async condense(input) {
-      const note = (
-        await complete({ model, system: CONDENSE_SYSTEM, prompt: condensePrompt(input), maxTokens: 1000 })
+      const note = completionText(
+        await complete({ model, system: CONDENSE_SYSTEM, prompt: condensePrompt(input), maxTokens: 1000 }),
       ).trim();
       if (!note) throw new Error(`condense reply from ${model} has no text`);
       return note;
