@@ -283,6 +283,7 @@ function engine(percent = 80, options: Record<string, unknown> = {}) {
         return compactResult;
       },
     },
+    process: { run: async (_argv: readonly string[]) => ({ exitCode: 0, stdout: '[]', stderr: '' }) },
     clock: { after: (_ms: number, fn: () => void) => deferred.push(fn) },
   };
   const next = async (event: unknown) => ({ passed: event });
@@ -351,6 +352,46 @@ describe('register', () => {
     expect(all).toContain(') one');
     expect(all).toContain(') two');
     expect(((await $.store.get('midturn:s1')) as { text: string }[]).map((n) => n.text)).toEqual(['three']);
+  });
+
+  it('leaves out a mid-turn prompt the user took back', async () => {
+    const { $, next, handlers } = engine();
+    for (const text of ['deploy to prod now', 'deploy to staging only'])
+      await handlers['prompt.submit']!($, { text, turnId: 't1', wait: false, origin: { kind: 'composer' } }, async (event: unknown) => event);
+    $.process.run = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify([['enqueue', 'deploy to prod now'], ['popAll', 'deploy to prod now'], ['enqueue', 'deploy to staging only']]),
+      stderr: '',
+    });
+    const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
+    const all = out.messages.map((m) => m.text).join('\n');
+    expect(all).toContain('deploy to staging only');
+    expect(all).not.toContain('deploy to prod now');
+  });
+
+  it('survives one dropped request, postpones its own compaction when the decider is away', async () => {
+    const { $, next, handlers } = engine();
+    const answer = $.http.fetch;
+    let calls = 0;
+    $.http.fetch = async (url, init) => (++calls === 1 ? { status: 503, ok: false, text: 'busy' } : answer(url, init));
+    const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
+    expect(out.messages.length).toBeGreaterThan(1);
+    $.http.fetch = async () => ({ status: 503, ok: false, text: 'busy' });
+    expect(await handlers['session.compact']!($, { trigger: 'plugin', messages: transcript() }, next)).toEqual({ skip: expect.stringContaining('503') });
+  });
+
+  it('restores a prompt typed during a built-in summary at the next compaction', async () => {
+    const { $, handlers } = engine();
+    const answer = $.http.fetch;
+    $.http.fetch = async () => ({ status: 503, ok: false, text: 'busy' });
+    const summary = message('user', 'This session is being continued. Summary.');
+    await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, async () => {
+      await handlers['prompt.submit']!($, { text: 'never touch prod', turnId: 't1', wait: false, origin: { kind: 'composer' } }, async (event: unknown) => event);
+      return { messages: [summary] };
+    });
+    $.http.fetch = answer;
+    const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: [summary, ...transcript()] }, async (e) => e)) as { messages: SessionMessage[] };
+    expect(out.messages.map((m) => m.text).join('\n')).toContain('never touch prod');
   });
 
   it('leaves subagent compactions to the engine and skips precompute (#107)', async () => {

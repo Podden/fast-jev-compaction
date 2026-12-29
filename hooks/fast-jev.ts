@@ -8,8 +8,8 @@ import type {
   TurnCompleteInput,
 } from 'claude-code';
 
-import { compact, reductionRatio, resolveOptions } from '../src/compact.js';
-import { anchorOf, collectDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
+import { compact, reductionRatio, resolveOptions, twice } from '../src/compact.js';
+import { anchorOf, collectDirectives, isWithdrawn, listedDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
 import {
   buildCondenseRequest,
   CONDENSE_SYSTEM,
@@ -275,6 +275,16 @@ type Store = {
   keys: () => Promise<string[]>;
 };
 
+/** Prints what the user took back from the queue, with the prompts sent again: only the session's log on disk knows. */
+const QUEUE_SCRIPT = `
+const fs = require('fs'), path = require('path');
+const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(require('os').homedir(), '.claude'), 'projects');
+const file = fs.readdirSync(root).map((d) => path.join(root, d, process.argv[1] + '.jsonl')).find((f) => fs.existsSync(f));
+const ops = file ? fs.readFileSync(file, 'utf8').split('\\n').filter((l) => l.includes('"queue-operation"')).map((l) => JSON.parse(l)).filter((o) => typeof o.content === 'string') : [];
+const popped = ops.filter((o) => o.operation === 'popAll').map((o) => o.content).join('\\n');
+console.log(JSON.stringify(ops.filter((o) => o.operation === 'popAll' || (o.operation === 'enqueue' && popped.includes(o.content.trim()))).map((o) => [o.operation, o.content])));
+`;
+
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'slack-ping']);
 const MAX_SESSIONS = 30;
 const MAX_NOTE_CHARS = 20_000;
@@ -477,12 +487,22 @@ export const register: Register = (on: On, options: PluginOptions) => {
     // Losing the noted prompts must never cost the compaction itself.
     const key = `midturn:${await $.session.id().catch(() => 'unknown')}`;
     const noted = ((await $.store.get(key).catch(() => undefined)) as MidTurnPrompt[] | undefined) ?? [];
-    const input = toSessionMessages(event.messages, restorePrompts(event.messages, noted));
+    const queue: [string, string][] =
+      noted.length === 0
+        ? []
+        : await (async () => JSON.parse((await $.process.run(['node', '-e', QUEUE_SCRIPT, await $.session.id()], { timeoutMs: 10_000 })).stdout))().catch(
+            (error) => {
+              $.ui.log(`${tag} withdrawn prompts not checked (${error instanceof Error ? error.message : String(error)})`);
+              return [];
+            },
+          );
+    const sent = noted.filter((n) => !isWithdrawn(n.text, queue));
+    const input = toSessionMessages(event.messages, restorePrompts(event.messages, sent));
     if (noted.length > 0) $.ui.log(`${tag} ${input.length - event.messages.length} of ${noted.length} mid-turn prompts put back`);
     const directives: Promise<Directive[]> = configured.rulesUrl
-      ? collectDirectives(input, (prompt) => askLlm(configured, fetchFn, prompt)).catch((error) => {
-          $.ui.log(`${tag} standing instructions not listed (${error instanceof Error ? error.message : String(error)})`);
-          return [];
+      ? collectDirectives(input, (prompt) => twice(() => askLlm(configured, fetchFn, prompt))).catch((error) => {
+          notify($, `${tag} standing instructions not updated (${error instanceof Error ? error.message : String(error)})`);
+          return listedDirectives(input);
         })
       : Promise.resolve([]);
     const fallBack = async (reason: string) => {
@@ -495,10 +515,13 @@ export const register: Register = (on: On, options: PluginOptions) => {
             out.skip !== undefined ? `skipped (${out.skip})` : `done: ${out.messages?.length ?? 0} messages`
           } in ${seconds(Date.now() - started)}`,
         );
-        if (out.skip === undefined) await updateNotes($, key, (notes) => notes.slice(noted.length)).catch(() => undefined);
+        if (out.skip !== undefined) return out;
         const listed = await directives;
-        if (out.skip !== undefined || !out.messages || listed.length === 0) return out;
-        return { ...out, messages: toSessionMessages(out.messages, placeDirectives(out.messages, listed, 0)) };
+        const messages = out.messages && toSessionMessages(out.messages, placeDirectives(out.messages, listed, 0));
+        // The summary removed what a prompt typed meanwhile was anchored to.
+        const after = messages && anchorOf(messages);
+        await updateNotes($, key, (notes) => notes.slice(noted.length).map((n) => (after ? { ...n, after } : n))).catch(() => undefined);
+        return messages && listed.length > 0 ? { ...out, messages } : out;
       } catch (error) {
         $.ui.log(
           `${tag} built-in summary failed in ${seconds(Date.now() - started)} (${
@@ -507,6 +530,12 @@ export const register: Register = (on: On, options: PluginOptions) => {
         );
         throw error;
       }
+    };
+    // Asked for early by this plugin: with the decider away, waiting for a later turn beats losing the history to a summary.
+    const giveUp = (reason: string) => {
+      if (event.trigger !== 'plugin') return fallBack(reason);
+      notify($, `${tag} postponed (${reason})`);
+      return { skip: reason };
     };
     try {
       const config = { ...configured, apiKey: await getApiKey($, configured) };
@@ -526,8 +555,10 @@ export const register: Register = (on: On, options: PluginOptions) => {
       );
       for (const line of decisionLogLines(result)) $.ui.log(line);
       for (const line of condenseErrorLines(result)) $.ui.log(line);
+      if (result.stats.undecided > 0) $.ui.log(`${tag} ${result.stats.undecided} runs kept: the decider did not answer for them`);
       if (reductionRatio(result) < config.minReductionRatio) {
-        return fallBack(`below ${percent(config.minReductionRatio)} minimum: ${summarize(result)}`);
+        const reason = `below ${percent(config.minReductionRatio)} minimum: ${summarize(result)}`;
+        return result.stats.undecided > 0 ? giveUp(reason) : fallBack(reason);
       }
       notify(
         $,
@@ -539,7 +570,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
       await updateNotes($, key, (notes) => notes.slice(noted.length)).catch(() => undefined);
       return { messages: withoutHandles(toSessionMessages(messages, placeDirectives(messages, listed, resolveOptions(config).preserveRecentMessages))) };
     } catch (error) {
-      return fallBack(error instanceof Error ? error.message : String(error));
+      return giveUp(error instanceof Error ? error.message : String(error));
     }
   });
 

@@ -142,6 +142,14 @@ export function sizeEpisode(
   return undefined;
 }
 
+/** Runs `fn` again once if it fails: a dropped connection must not cost the result. */
+export async function twice<T>(fn: () => Promise<T>): Promise<T> {
+  return fn().catch(fn);
+}
+
+/** Episodes that may stay undecided before the decider counts as down. */
+const MAX_UNDECIDED = 2;
+
 /**
  * Maps `items` through `fn` with at most `limit` calls in flight (0: all at
  * once), keeping the order. A server that queues requests (decider) would
@@ -237,8 +245,9 @@ export function reductionRatio(result: Pick<CompactResult, 'stats'>): number {
  * Episodes whose keep probability (1 − that answer) falls below
  * `keepThreshold` are replaced by one line per call. With a `condenser`, kept
  * episodes of at least `condenseMinChars` are replaced by its fact note
- * instead; a failed condenser call keeps the episode. Throws when Jev fails;
- * the caller decides whether to fall back.
+ * instead; a failed condenser call keeps the episode, and so do up to
+ * `MAX_UNDECIDED` failed Jev requests. Throws when Jev is down; the caller
+ * decides whether to fall back.
  */
 export async function compact(
   messages: readonly Message[],
@@ -260,7 +269,9 @@ export async function compact(
     if (item) sized.push(item);
   }
   const deciderStarted = Date.now();
-  const answered = await mapLimited(sized, resolved.maxConcurrentRequests, async (item) => {
+  let decided = 0;
+  let undecided = 0;
+  const ask = async (item: SizedEpisode): Promise<number> => {
     if (resolved.deciderRelevance) {
       const { answers } = await asker.ask(relevanceState(messages, item.episode, goal), { needed: RELEVANCE_QUESTION });
       return noulAnswer(answers, 'needed');
@@ -268,6 +279,17 @@ export async function compact(
     const state: EpisodeState = { context: STATE_CONTEXT, goal, episodes: [item.entry] };
     const { answers } = await asker.ask(state, questionFor(item.episode));
     return 1 - noulAnswer(answers, `outcome_${item.episode.id}`);
+  };
+  const answered = await mapLimited(sized, resolved.maxConcurrentRequests, async (item) => {
+    try {
+      const keep = await twice(() => ask(item));
+      decided += 1;
+      return keep;
+    } catch (error) {
+      undecided += 1;
+      if (decided === 0 || undecided > MAX_UNDECIDED) throw error;
+      return 1;
+    }
   });
   const deciderMs = Date.now() - deciderStarted;
 
@@ -354,6 +376,7 @@ export async function compact(
       kept: decisions.filter((d) => d.action !== 'replace').length,
       condensed: decisions.filter((d) => d.action === 'condense').length,
       condenseFailed,
+      undecided,
       condenseMs,
       deciderMs,
       skipped: episodes.length - decisions.length,

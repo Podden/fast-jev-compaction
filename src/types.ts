@@ -197,6 +197,8 @@ export interface CompactResult {
     condensed: number;
     /** Condenser calls that failed; their episodes stayed verbatim. */
     condenseFailed: number;
+    /** Episodes kept because the decider did not answer for them. */
+    undecided: number;
     /** Wall time of the condenser stage. */
     condenseMs: number;
     /** Wall time of the Jev requests. */

@@ -28,6 +28,17 @@ export function anchorOf(messages: readonly Message[]): Anchor | undefined {
   return undefined;
 }
 
+/** Whether the user took a queued prompt back into the input box (`popAll`) and did not send it again. */
+export function isWithdrawn(sent: string, queue: readonly (readonly [operation: string, content: string])[]): boolean {
+  const text = sent.trim();
+  let withdrawn = false;
+  for (const [operation, content] of queue) {
+    if (operation === 'enqueue' && content.trim() === text) withdrawn = false;
+    if (operation === 'popAll' && `\n${content.trim()}\n`.includes(`\n${text}\n`)) withdrawn = true;
+  }
+  return withdrawn;
+}
+
 function anchorIndex(messages: readonly Message[], anchor: Anchor): number {
   const isAnchor = (m: Message) =>
     'tool' in anchor
@@ -150,8 +161,17 @@ export function parseDirectives(reply: string, texts: readonly string[]): Direct
   return [...found.values()].slice(0, MAX_ITEMS);
 }
 
+/** The items an earlier compaction listed. */
+export function listedDirectives(messages: readonly Message[]): Directive[] {
+  const block = messages.flatMap((m) => (m.role === 'assistant' ? (m.text.match(BLOCK) ?? []) : [])).at(-1) ?? '';
+  return [...block.matchAll(/^- "(.*)"(?: \(([^()]*)\))?$/gm)].map(([, quote, note]) => ({ quote: quote!, ...(note ? { note } : {}) }));
+}
+
 export async function collectDirectives(messages: readonly Message[], ask: (prompt: string) => Promise<string>): Promise<Directive[]> {
-  const texts = userTexts(messages);
+  const typed = userTexts(messages);
+  // After a built-in summary the block is all that is left of what the user said before it.
+  const said = typed.map(squash);
+  const texts = [...listedDirectives(messages).map((d) => d.quote).filter((q) => !said.some((text) => text.includes(q))), ...typed];
   return texts.length === 0 ? [] : parseDirectives(await ask(directivesPrompt(texts)), texts);
 }
 

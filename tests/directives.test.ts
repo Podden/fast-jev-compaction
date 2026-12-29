@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorOf, collectEpisodes, collectToolCalls, directivesPrompt, parseDirectives, placeDirectives, restorePrompts, userTexts, type Message, type MidTurnPrompt } from '../src/index.js';
+import { anchorOf, collectDirectives, listedDirectives, userWords, collectEpisodes, collectToolCalls, directivesPrompt, parseDirectives, placeDirectives, restorePrompts, userTexts, type Message, type MidTurnPrompt } from '../src/index.js';
 
 const say = (role: Message['role'], text: string): Message => ({ role, text, toolUses: [] });
 const call = (...ids: string[]): Message => ({ role: 'assistant', text: '', toolUses: ids.map((id) => ({ tool_use_id: id, tool: 'Bash', input: {} })) });
@@ -63,6 +63,13 @@ describe('directives', () => {
 
   it('drops quotes the user never wrote and uses the complete items of a cut-off reply', () => {
     expect(parseDirectives('[{"quote":"nie pushen"},{"quote":"immer pushen"},{"quote":"nie lö', ['bitte\nnie  pushen!'])).toEqual([{ quote: 'nie pushen' }]);
+  });
+
+  it('keeps quotes inside an answer and the rules an earlier compaction listed', async () => {
+    expect(userWords('AskUserQuestion', 'The user answered: "Branch?"="Nimm "develop", nie main", "Port?"="9000". You can now continue.', false)).toBe('Nimm "develop", nie main | 9000');
+    const messages = placeDirectives([say('user', 'This session is being continued.'), say('assistant', 'ok'), say('user', 'weiter gehts')], [{ quote: 'nie pushen', note: 'gilt immer' }], 0);
+    expect(listedDirectives(messages)).toEqual([{ quote: 'nie pushen', note: 'gilt immer' }]);
+    expect(await collectDirectives(messages, async () => '[{"quote":"nie pushen"}]')).toEqual([{ quote: 'nie pushen' }]);
   });
 
   it('never puts the block into a user message', () => {

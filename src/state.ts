@@ -239,7 +239,12 @@ const REFUSAL = /^The user (?:doesn't|does not) want to (?:proceed|take this act
  * Empty for any other result, whatever words it contains.
  */
 export function userWords(tool: string, result: string, isError: boolean): string {
-  if (tool === 'AskUserQuestion' && !isError) return [...result.matchAll(/"="([^"]*)"/g)].map((match) => match[1]!).join(' | ');
+  if (tool === 'AskUserQuestion' && !isError) {
+    // `"question"="answer", "question"="answer". You can now …`; an answer may hold quotes itself.
+    const first = result.indexOf('"="');
+    if (first < 0) return '';
+    return result.slice(first + 3).split(/", "[\s\S]*?"="|"?\. You can now[\s\S]*$|"\.?$/).filter(Boolean).join(' | ');
+  }
   if (!isError || !REFUSAL.test(result)) return '';
   return /the user said:\s*([\s\S]*)/.exec(result)?.[1]?.trim() ?? '';
 }
