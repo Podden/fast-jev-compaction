@@ -1,5 +1,5 @@
-import { isPinned, isToolNotice, userWords } from './state.js';
-import type { Message, RelevanceJudge } from './types.js';
+import { isPinned, isToolNotice, MID_TURN, userWords } from './state.js';
+import type { Message } from './types.js';
 
 /** A prompt the user sent while the assistant was working, and the last tool call before it. */
 export interface MidTurnPrompt {
@@ -9,7 +9,7 @@ export interface MidTurnPrompt {
 
 const BLOCK_START = '[fast-jev-compaction standing instructions:';
 const BLOCK = /\n*\[fast-jev-compaction standing instructions:[^\n]*(?:\n- [^\n]*)*\n\]/g;
-const MAX_ITEMS = 30;
+const MAX_ITEMS = 20;
 
 const squash = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
@@ -20,11 +20,12 @@ const squash = (text: string): string => text.replace(/\s+/g, ' ').trim();
  */
 export function restorePrompts(messages: readonly Message[], prompts: readonly MidTurnPrompt[]): Message[] {
   const out = [...messages];
-  for (const { text, after } of prompts) {
-    if (!text.trim() || out.some((m) => m.role === 'user' && m.text.includes(text.trim()))) continue;
+  for (const { text: sent, after } of prompts) {
+    const text = `${MID_TURN}${sent}`;
+    if (!sent.trim() || out.some((m) => m.role === 'user' && m.text.includes(sent.trim()))) continue;
     let at = after === undefined ? -1 : out.findIndex((m) => m.toolResults?.some((r) => r.tool_use_id === after));
     if (at < 0) {
-      out.splice(Math.max(1, out.length - 1), 0, { role: 'user', text: `(sent earlier, while you were working) ${text}`, toolUses: [] });
+      out.splice(Math.max(1, out.length - 1), 0, { role: 'user', text, toolUses: [] });
       continue;
     }
     // Parallel calls: every tool_use up to here needs its result first. Earlier prompts for the same call stay in front.
@@ -73,7 +74,7 @@ Pick what must still be obeyed for the rest of the session:
 - permissions and their limits
 - lasting facts about the environment that change how to work
 Leave out: one-off requests that are done, questions, small talk, logs and pasted text, and anything a later message replaced (keep only the later one). When unsure whether a rule or a safety limit still applies, include it.
-For each, copy the user's own words exactly, character by character including typos, as one continuous excerpt from one message, 5 to 250 characters, enough to be understood alone. If it needs context, add a short note in the user's language.
+For each, copy the user's own words exactly, character by character including typos, as one continuous excerpt from one message, 5 to 250 characters, enough to be understood alone. Only if it cannot be understood alone, add a note of at most 8 words in the user's language.
 At most ${MAX_ITEMS} items, most important first. Reply with a JSON array only: [{"n": message number, "quote": "...", "note": "..."}]`;
 }
 
@@ -85,9 +86,15 @@ export interface Directive {
 /** Items whose quote the user really wrote; a made-up rule must never pass as the user's. */
 export function parseDirectives(reply: string, texts: readonly string[]): Directive[] {
   const from = reply.indexOf('[');
-  const to = reply.lastIndexOf(']');
-  if (from < 0 || to < from) throw new Error('directives: reply has no JSON array');
-  const items = JSON.parse(reply.slice(from, to + 1)) as { quote?: unknown; note?: unknown }[];
+  if (from < 0) throw new Error('directives: reply has no JSON array');
+  // A reply cut off at the token limit still holds complete items.
+  const items = (reply.slice(from).match(/\{[^{}]*\}/g) ?? []).flatMap((item) => {
+    try {
+      return [JSON.parse(item) as { quote?: unknown; note?: unknown }];
+    } catch {
+      return [];
+    }
+  });
   const said = texts.map(squash);
   const found = new Map<string, Directive>();
   for (const { quote, note } of items) {
@@ -99,9 +106,9 @@ export function parseDirectives(reply: string, texts: readonly string[]): Direct
   return [...found.values()].slice(0, MAX_ITEMS);
 }
 
-export async function collectDirectives(messages: readonly Message[], judge: RelevanceJudge): Promise<Directive[]> {
+export async function collectDirectives(messages: readonly Message[], ask: (prompt: string) => Promise<string>): Promise<Directive[]> {
   const texts = userTexts(messages);
-  return texts.length === 0 ? [] : parseDirectives(await judge.judge(directivesPrompt(texts)), texts);
+  return texts.length === 0 ? [] : parseDirectives(await ask(directivesPrompt(texts)), texts);
 }
 
 /**

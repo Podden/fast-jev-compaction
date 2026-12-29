@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseDirectives, placeDirectives, restorePrompts, userTexts, type Message } from '../src/index.js';
+import { collectEpisodes, collectToolCalls, parseDirectives, placeDirectives, restorePrompts, userTexts, type Message } from '../src/index.js';
 
 const say = (role: Message['role'], text: string): Message => ({ role, text, toolUses: [] });
 const call = (...ids: string[]): Message => ({ role: 'assistant', text: '', toolUses: ids.map((id) => ({ tool_use_id: id, tool: 'Bash', input: {} })) });
@@ -11,7 +11,14 @@ describe('restorePrompts', () => {
       { text: 'first', after: 'a' },
       { text: 'second', after: 'a' },
     ]);
-    expect(out.map((m) => m.text || m.toolResults?.[0]?.tool_use_id || 'call')).toEqual(['go', 'call', 'a', 'b', 'first', 'second', 'done']);
+    expect(out.map((m) => m.text || m.toolResults?.[0]?.tool_use_id || 'call')).toEqual(['go', 'call', 'a', 'b', '(sent while you were working) first', '(sent while you were working) second', 'done']);
+  });
+
+  it('keeps the run around a mid-turn prompt compactable, also in later compactions', () => {
+    const messages = restorePrompts([say('user', 'go'), call('a'), result('a'), call('b'), result('b'), say('assistant', 'done'), say('user', 'x')], [{ text: 'faster', after: 'a' }]);
+    const [episode] = collectEpisodes(messages, collectToolCalls(messages, 1), 1);
+    expect(episode?.calls.map((c) => c.tool_use_id)).toEqual(['a', 'b']);
+    expect(messages[episode!.end]?.text).toBe('done');
   });
 
   it('does not repeat a prompt the transcript already holds', () => {
@@ -31,6 +38,10 @@ describe('directives', () => {
 
   it('drops quotes the user never wrote', () => {
     expect(parseDirectives('[{"quote":"nie pushen"},{"quote":"immer pushen"}]', ['bitte\nnie  pushen!'])).toEqual([{ quote: 'nie pushen' }]);
+  });
+
+  it('uses the complete items of a reply cut off at the token limit', () => {
+    expect(parseDirectives('[{"quote":"nie pushen"},{"quote":"nie lö', ['nie pushen'])).toEqual([{ quote: 'nie pushen' }]);
   });
 
   it('replaces the block of an earlier compaction', () => {

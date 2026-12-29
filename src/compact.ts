@@ -27,7 +27,7 @@ import type {
   ResolvedCompactOptions,
 } from './types.js';
 
-import { judgeRelevance, relevanceState, RELEVANCE_QUESTION } from './relevance.js';
+import { relevanceState, RELEVANCE_QUESTION } from './relevance.js';
 
 export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   goal: '',
@@ -43,7 +43,6 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   replyMinChars: 2000,
   deciderRelevance: false,
   relevanceThreshold: 0.2,
-  relevanceMaxChars: 300_000,
 };
 
 /** Tokens the request envelope (`model`, key names) adds around state and questions. */
@@ -87,7 +86,6 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
     replyMinChars: Math.max(0, finite(options.replyMinChars, DEFAULT_OPTIONS.replyMinChars)),
     deciderRelevance: options.deciderRelevance ?? DEFAULT_OPTIONS.deciderRelevance,
     relevanceThreshold: finite(options.relevanceThreshold, DEFAULT_OPTIONS.relevanceThreshold),
-    relevanceMaxChars: finite(options.relevanceMaxChars, DEFAULT_OPTIONS.relevanceMaxChars),
     maxConcurrentCondense: Math.max(
       0,
       Math.floor(finite(options.maxConcurrentCondense, DEFAULT_OPTIONS.maxConcurrentCondense)),
@@ -250,7 +248,7 @@ export async function compact(
   const started = Date.now();
   const resolved = resolveOptions(options);
   const calls = collectToolCalls(messages, resolved.preserveRecentMessages);
-  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages, options.relevance !== undefined || resolved.deciderRelevance);
+  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages, resolved.deciderRelevance);
   const charsBefore = messages.reduce((sum, message) => sum + messageChars(message), 0);
 
   const goal = resolved.goal || goalFromMessages(messages);
@@ -262,18 +260,11 @@ export async function compact(
     if (item) sized.push(item);
   }
   const deciderStarted = Date.now();
-  const { scores, errors: relevanceErrors } = options.relevance
-    ? await judgeRelevance(messages, calls, sized.map((item) => item.episode), options.relevance, resolved.relevanceMaxChars)
-    : { scores: new Map<string, number>(), errors: [] };
   const answered = await mapLimited(sized, resolved.maxConcurrentRequests, async (item) => {
-    const score = scores.get(item.episode.id);
-    if (score !== undefined) return score;
     if (resolved.deciderRelevance) {
       const { answers } = await asker.ask(relevanceState(messages, item.episode, goal), { needed: RELEVANCE_QUESTION });
       return noulAnswer(answers, 'needed');
     }
-    // Without a relevance score an interrupted run has no text that could state its outcome.
-    if (messages[item.episode.end]?.role === 'user') return 1;
     const state: EpisodeState = { context: STATE_CONTEXT, goal, episodes: [item.entry] };
     const { answers } = await asker.ask(state, questionFor(item.episode));
     return 1 - noulAnswer(answers, `outcome_${item.episode.id}`);
@@ -282,7 +273,7 @@ export async function compact(
 
   const decisions: EpisodeDecision[] = sized.map(({ episode }, index) => {
     const keep = answered[index]!;
-    const judged = scores.has(episode.id) || resolved.deciderRelevance;
+    const judged = resolved.deciderRelevance;
     return {
       id: episode.id,
       calls: episode.calls.length,
@@ -362,8 +353,6 @@ export async function compact(
       replaced: decisions.filter((d) => d.action === 'replace').length,
       kept: decisions.filter((d) => d.action !== 'replace').length,
       condensed: decisions.filter((d) => d.action === 'condense').length,
-      relevant: scores.size,
-      relevanceErrors,
       condenseFailed,
       condenseMs,
       deciderMs,
@@ -372,7 +361,7 @@ export async function compact(
       repliesAbridged: texts.repliesAbridged,
       notesShrunk: texts.notesShrunk,
       stateTokens: Math.max(0, ...sized.map((item) => baseTokens + item.entryTokens)),
-      requests: sized.filter(({ episode }) => !scores.has(episode.id)).length,
+      requests: sized.length,
       ms: Date.now() - started,
     },
   };

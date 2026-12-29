@@ -10,7 +10,6 @@ import type {
 
 import { compact, reductionRatio, resolveOptions } from '../src/compact.js';
 import { collectDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
-import { buildRelevanceRequest } from '../src/relevance.js';
 import {
   buildCondenseRequest,
   CONDENSE_SYSTEM,
@@ -24,7 +23,6 @@ import type {
   EpisodeCondenser,
   JevAsker,
   Message,
-  RelevanceJudge,
   ToolResult,
   ToolUse,
 } from '../src/types.js';
@@ -63,11 +61,9 @@ export type HookConfig = CompactOptions & {
   condenseModel: string;
   /** A Claude model (`haiku` or a full id) that writes the fact note through the session's own client; wins over `condenseUrl`. */
   condenseClaudeModel?: string;
-  /** OpenAI-compatible chat completions URL of the LLM that judges relevance and lists the user's standing instructions. */
-  relevanceUrl?: string;
-  relevanceModel?: string;
-  /** A Claude model for the same job through the session's own client; no 30 s limit, wins over `relevanceUrl`. */
-  relevanceClaudeModel?: string;
+  /** OpenAI-compatible chat completions URL of the LLM that lists the user's standing instructions; unset: no list. */
+  rulesUrl?: string;
+  rulesModel?: string;
 };
 
 /**
@@ -138,7 +134,7 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
   if (condenseUrl) config.condenseUrl = condenseUrl;
   const condenseClaudeModel = optionString(options, 'condenseClaudeModel');
   if (condenseClaudeModel) config.condenseClaudeModel = condenseClaudeModel;
-  for (const key of ['relevanceUrl', 'relevanceModel', 'relevanceClaudeModel'] as const) {
+  for (const key of ['rulesUrl', 'rulesModel'] as const) {
     const value = optionString(options, key);
     if (value) config[key] = value;
   }
@@ -253,20 +249,22 @@ export function claudeCondenser(complete: ModelComplete, model: string): Episode
   };
 }
 
-/** The LLM that sees the whole talk, or undefined when none is configured. */
-export function relevanceJudge(config: HookConfig, fetchFn: HookFetch, complete?: ModelComplete): RelevanceJudge | undefined {
-  const { relevanceClaudeModel, relevanceUrl, relevanceModel, condenseModel } = config;
-  if (relevanceClaudeModel && complete) {
-    return { judge: async (prompt) => completionText(await complete({ model: relevanceClaudeModel, prompt, maxTokens: 4000 })) };
-  }
-  if (!relevanceUrl) return undefined;
-  return {
-    async judge(prompt) {
-      const request = buildRelevanceRequest({ url: relevanceUrl, model: relevanceModel ?? condenseModel }, prompt);
-      const response = await fetchFn(request.url, request);
-      return parseCondenseResponse(response.status, response.ok, response.text);
-    },
-  };
+/** Asks the local LLM; without reasoning, because `$.http.fetch` gives up after 30 s. */
+export async function askLlm(config: HookConfig, fetchFn: HookFetch, prompt: string): Promise<string> {
+  const response = await fetchFn(config.rulesUrl!, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: config.rulesModel ?? config.condenseModel,
+      max_tokens: 1500,
+      temperature: 0,
+      reasoning_effort: 'none',
+      messages: [{ role: 'user', content: prompt }],
+    }),
+  });
+  if (!response.ok) throw new Error(`rules: HTTP ${response.status} ${response.text.slice(0, 200)}`);
+  const reply = JSON.parse(response.text) as { choices?: { message?: { content?: string | null } }[] };
+  return reply.choices?.[0]?.message?.content ?? '';
 }
 
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'slack-ping']);
@@ -304,11 +302,10 @@ export async function compactSession(
       : config.condenseUrl
         ? llmCondenser(fetchFn, config.condenseUrl, config.condenseModel)
         : undefined;
-  const relevance = relevanceJudge(config, fetchFn, complete);
   const result = await compact(
     messages,
     jevAsker(fetchFn, config.apiKey, config.model, config.baseUrl),
-    { ...config, ...(condenser ? { condenser } : {}), ...(relevance ? { relevance } : {}), ...(archive ? { archive } : {}) },
+    { ...config, ...(condenser ? { condenser } : {}), ...(archive ? { archive } : {}) },
   );
   return { result, messages: toSessionMessages(messages, result.messages) };
 }
@@ -459,9 +456,8 @@ export const register: Register = (on: On, options: PluginOptions) => {
     const noted = ((await $.store.get(key).catch(() => undefined)) as MidTurnPrompt[] | undefined) ?? [];
     const input = toSessionMessages(event.messages, restorePrompts(event.messages, noted));
     if (noted.length > 0) $.ui.log(`${tag} ${input.length - event.messages.length} of ${noted.length} mid-turn prompts put back`);
-    const judge = relevanceJudge(configured, fetchFn, (request) => $.model.complete(request));
-    const directives: Promise<Directive[]> = judge
-      ? collectDirectives(input, judge).catch((error) => {
+    const directives: Promise<Directive[]> = configured.rulesUrl
+      ? collectDirectives(input, (prompt) => askLlm(configured, fetchFn, prompt)).catch((error) => {
           $.ui.log(`${tag} standing instructions not listed (${error instanceof Error ? error.message : String(error)})`);
           return [];
         })
@@ -476,6 +472,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
             out.skip !== undefined ? `skipped (${out.skip})` : `done: ${out.messages?.length ?? 0} messages`
           } in ${seconds(Date.now() - started)}`,
         );
+        if (out.skip === undefined) await $.store.delete(key).catch(() => undefined);
         const listed = await directives;
         if (out.skip !== undefined || !out.messages || listed.length === 0) return out;
         return { ...out, messages: toSessionMessages(out.messages, placeDirectives(out.messages, listed, 0)) };
@@ -506,7 +503,6 @@ export const register: Register = (on: On, options: PluginOptions) => {
       );
       for (const line of decisionLogLines(result)) $.ui.log(line);
       for (const line of condenseErrorLines(result)) $.ui.log(line);
-      for (const line of result.stats.relevanceErrors) $.ui.log(`${tag} ${line.slice(0, 300)}`);
       if (reductionRatio(result) < config.minReductionRatio) {
         return fallBack(`below ${percent(config.minReductionRatio)} minimum: ${summarize(result)}`);
       }

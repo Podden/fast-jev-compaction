@@ -87,7 +87,7 @@ export interface EpisodeDecision {
   id: string;
   calls: number;
   chars: number;
-  /** The relevance judge's score, or 1 − Jev's probability that the text after the episode reports its outcome. */
+  /** With `deciderRelevance` the probability that the run is still needed, otherwise 1 − Jev's probability that the text after the episode reports its outcome. */
   keep: number;
   judgedBy: 'relevance' | 'jev';
   /** `condense`: kept by Jev, then replaced by the condenser's fact note. */
@@ -122,11 +122,6 @@ export interface EpisodeCondenser {
   condense(input: CondenseInput): Promise<string>;
 }
 
-/** An LLM that reads the relevance prompt and replies with the scores; a rejection hands the runs to the decider. */
-export interface RelevanceJudge {
-  judge(prompt: string): Promise<string>;
-}
-
 export interface CompactOptions {
   /** Ongoing task description; defaults to the last few user prompts. */
   goal?: string;
@@ -142,14 +137,10 @@ export interface CompactOptions {
   truncateHeadChars?: number;
   /** Requests in flight at once; 1 for a single-GPU server like decider. 0 for no limit. Default 0. */
   maxConcurrentRequests?: number;
-  /** Judges with the whole talk in view what the rest of the session still needs; replaces Jev's question where it answers. */
-  relevance?: RelevanceJudge;
-  /** Ask the decider itself whether the rest of the session still needs a run, where `relevance` gives no score. Needs a model that can (d3 4B; d1-2B cannot). Default false. */
+  /** Ask whether the rest of the session still needs a run instead of whether its result was stated. Experimental: with d3 4B it kept fewer facts than the default question (26 against 31 of 43). Default false. */
   deciderRelevance?: boolean;
   /** Minimum relevance (0 to 1) for an episode to be kept or condensed. Default 0.2. */
   relevanceThreshold?: number;
-  /** Characters of talk shown to the relevance judge at most. Default 300000. */
-  relevanceMaxChars?: number;
   /** Condenses episodes Jev keeps into a fact note; unset leaves them verbatim. */
   condenser?: EpisodeCondenser;
   /** Smallest kept episode (tool input and output chars) worth condensing. Default 4000. */
@@ -186,7 +177,6 @@ export interface ResolvedCompactOptions {
   replyMinChars: number;
   deciderRelevance: boolean;
   relevanceThreshold: number;
-  relevanceMaxChars: number;
 }
 
 export interface CompactResult {
@@ -218,9 +208,6 @@ export interface CompactResult {
     repliesAbridged: number;
     /** Messages whose notes from earlier compactions got shorter. */
     notesShrunk: number;
-    /** Episodes scored by the relevance judge, and what went wrong with it. */
-    relevant: number;
-    relevanceErrors: string[];
     /** Largest state of any request. */
     stateTokens: number;
     requests: number;

@@ -117,6 +117,9 @@ function inputChars(input: Record<string, unknown>): number {
   }
 }
 
+/** Marks a prompt that was sent while the assistant worked; it does not end the run around it. */
+export const MID_TURN = '(sent while you were working) ';
+
 /**
  * Splits the conversation into episodes: the tool calls between one text and
  * the next. Only episodes closed by an assistant text, outside the pinned
@@ -140,7 +143,7 @@ export function collectEpisodes(
   let open: { start: number; calls: ToolCall[] } | undefined;
   messages.forEach((message, index) => {
     const hasText = message.text.trim().length > 0 && !isToolNotice(message);
-    const prompt = message.role === 'user' && hasText && (message.toolResults ?? []).length === 0;
+    const prompt = message.role === 'user' && hasText && !message.text.startsWith(MID_TURN) && (message.toolResults ?? []).length === 0;
     if (open && (prompt || (message.role === 'assistant' && hasText))) {
       const closed =
         (message.role === 'assistant' || withInterrupted) &&

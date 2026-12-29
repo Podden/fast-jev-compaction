@@ -1,6 +1,6 @@
 {
   "name": "fast-jev-compaction",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Verbatim Jev-guided compaction for Claude Code sessions: search runs whose outcome is already written down shrink to one line per call.",
   "license": "MIT",
   "userConfig": {
@@ -109,7 +109,7 @@
     "deciderRelevance": {
       "type": "boolean",
       "title": "Decider judges relevance",
-      "description": "Ask the decider whether the rest of the session still needs a run (superseded, finished, dropped?) instead of only whether its result was stated. Turn on only with a model that can judge this, e.g. d3 4B; d1-2B cannot.",
+      "description": "Experimental: ask whether the rest of the session still needs a run instead of whether its result was stated. With d3 4B this kept fewer facts, so it is off.",
       "default": false
     },
     "relevanceThreshold": {
@@ -118,22 +118,16 @@
       "description": "Runs scoring below this (0 to 1) are replaced by one line per call; their outputs stay archived.",
       "default": 0.2
     },
-    "relevanceClaudeModel": {
+    "rulesUrl": {
       "type": "string",
-      "title": "Claude judge model",
-      "description": "Claude model that judges relevance with the whole talk in view and lists the user's standing instructions, through the session's own client. No 30 s limit; billed to the Claude account. Empty: relevanceUrl decides.",
+      "title": "Standing instructions URL",
+      "description": "OpenAI-compatible chat completions URL of a (local) LLM that lists the user's rules and decisions that still apply, as checked verbatim quotes. Must answer within 30 s. Empty: no list.",
       "default": ""
     },
-    "relevanceUrl": {
+    "rulesModel": {
       "type": "string",
-      "title": "Judge URL",
-      "description": "OpenAI-compatible chat completions URL for the same job. Requests over 30 s are aborted by Claude Code. Empty: off.",
-      "default": ""
-    },
-    "relevanceModel": {
-      "type": "string",
-      "title": "Judge model",
-      "description": "Model name sent to relevanceUrl. Empty: the condenser model.",
+      "title": "Standing instructions model",
+      "description": "Model name sent to rulesUrl. Empty: the condenser model.",
       "default": ""
     }
   }

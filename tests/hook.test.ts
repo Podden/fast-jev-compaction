@@ -310,7 +310,7 @@ describe('register', () => {
   });
 
   it('puts a prompt typed mid-turn back where it was sent and lists only quotes the user wrote', async () => {
-    const { $, next, handlers } = engine(80, { relevanceUrl: 'http://llm.local/v1/chat/completions' });
+    const { $, next, handlers } = engine(80, { rulesUrl: 'http://llm.local/v1/chat/completions' });
     const jev = $.http.fetch;
     $.http.fetch = async (url, init) => {
       if (!url.includes('chat/completions')) return jev(url, init);
@@ -323,7 +323,7 @@ describe('register', () => {
     await handlers['prompt.submit']!($, typed, next);
     await handlers['prompt.submit']!($, { ...typed, text: 'done', origin: { kind: 'task-notification' } }, next);
     const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
-    const at = out.messages.findIndex((m) => m.text === typed.text);
+    const at = out.messages.findIndex((m) => m.text === `(sent while you were working) ${typed.text}`);
     expect(at).toBeGreaterThan(0);
     expect(at).toBeLessThan(out.messages.findIndex((m) => m.text.startsWith('b.test.ts expects 3')));
     const all = out.messages.map((m) => m.text).join('\n');
