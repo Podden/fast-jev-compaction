@@ -435,23 +435,24 @@ function notify(
   $.ui.toast(text, { timeoutMs: 15_000 });
 }
 
+// Reads and writes of the noted prompts take turns; prompts can overlap each other and a compaction.
+let storing: Promise<unknown> = Promise.resolve();
+// Declared at the top of the file: Claude Code refuses to load a hooks module that passes $ to a nested function.
+function updateNotes($: { store: Store }, key: string, change: (notes: MidTurnPrompt[]) => MidTurnPrompt[]) {
+  const run = storing.then(async () => {
+    const notes = change(((await $.store.get(key)) as MidTurnPrompt[] | undefined) ?? []);
+    if (notes.length === 0) return $.store.delete(key);
+    const others = (await $.store.keys()).filter((k) => k.startsWith('midturn:') && k !== key);
+    for (const old of others.slice(0, Math.max(0, others.length - MAX_SESSIONS))) await $.store.delete(old);
+    return $.store.set(key, notes);
+  });
+  storing = run.catch(() => undefined);
+  return run;
+}
+
 export const register: Register = (on: On, options: PluginOptions) => {
   const configured = resolveHookConfig(options);
   let compacting = false;
-
-  // Reads and writes of the noted prompts take turns; prompts can overlap each other and a compaction.
-  let storing: Promise<unknown> = Promise.resolve();
-  const updateNotes = ($: { store: Store }, key: string, change: (notes: MidTurnPrompt[]) => MidTurnPrompt[]) => {
-    const run = storing.then(async () => {
-      const notes = change(((await $.store.get(key)) as MidTurnPrompt[] | undefined) ?? []);
-      if (notes.length === 0) return $.store.delete(key);
-      const others = (await $.store.keys()).filter((k) => k.startsWith('midturn:') && k !== key);
-      for (const old of others.slice(0, Math.max(0, others.length - MAX_SESSIONS))) await $.store.delete(old);
-      return $.store.set(key, notes);
-    });
-    storing = run.catch(() => undefined);
-    return run;
-  };
 
   // The engine leaves prompts typed mid-turn out of what a compact hook gets, so note them as they come in.
   on('prompt.submit', async ($, event, next) => {
