@@ -319,9 +319,11 @@ describe('register', () => {
         : 'no scores';
       return { status: 200, ok: true, text: JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }) };
     };
-    const typed = { text: 'stop, never touch the database', turnId: 't1', origin: { kind: 'composer' } };
-    await handlers['prompt.submit']!($, typed, next);
-    await handlers['prompt.submit']!($, { ...typed, text: 'done', origin: { kind: 'task-notification' } }, next);
+    const typed = { text: 'stop, never touch the database', turnId: 't1', wait: false, origin: { kind: 'composer' } };
+    const submitted = async (event: unknown) => event;
+    await handlers['prompt.submit']!($, typed, submitted);
+    await handlers['prompt.submit']!($, { ...typed, text: 'token sk-123' }, async () => ({ drop: 'secret' }));
+    await handlers['prompt.submit']!($, { ...typed, text: 'done', origin: { kind: 'task-notification' } }, submitted);
     const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
     const at = out.messages.findIndex((m) => m.text === `(sent while you were working) ${typed.text}`);
     expect(at).toBeGreaterThan(0);
@@ -329,7 +331,26 @@ describe('register', () => {
     const all = out.messages.map((m) => m.text).join('\n');
     expect(all).toContain('- "never touch the database"');
     expect(all).not.toContain('delete everything');
+    expect(all).not.toContain('sk-123');
     expect(await $.store.keys()).toEqual([]);
+  });
+
+  it('keeps prompts typed during a compaction and overlapping prompts for the next one', async () => {
+    const { $, next, handlers } = engine();
+    const submit = (text: string) =>
+      handlers['prompt.submit']!($, { text, turnId: 't1', wait: false, origin: { kind: 'composer' } }, async (event: unknown) => event);
+    await Promise.all([submit('one'), submit('two')]);
+    const jev = $.http.fetch;
+    let late: Promise<unknown> | undefined;
+    $.http.fetch = async (url, init) => {
+      await (late ??= submit('three'));
+      return jev(url, init);
+    };
+    const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
+    const all = out.messages.map((m) => m.text).join('\n');
+    expect(all).toContain(') one');
+    expect(all).toContain(') two');
+    expect(((await $.store.get('midturn:s1')) as { text: string }[]).map((n) => n.text)).toEqual(['three']);
   });
 
   it('leaves subagent compactions to the engine and skips precompute (#107)', async () => {

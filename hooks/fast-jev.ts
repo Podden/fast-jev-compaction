@@ -9,7 +9,7 @@ import type {
 } from 'claude-code';
 
 import { compact, reductionRatio, resolveOptions } from '../src/compact.js';
-import { collectDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
+import { anchorOf, collectDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
 import {
   buildCondenseRequest,
   CONDENSE_SYSTEM,
@@ -17,6 +17,7 @@ import {
   parseCondenseResponse,
 } from '../src/condense.js';
 import { buildJevRequest, DEFAULT_MODEL, parseJevResponse } from '../src/request.js';
+import { cut } from '../src/state.js';
 import type {
   CompactOptions,
   CompactResult,
@@ -267,8 +268,16 @@ export async function askLlm(config: HookConfig, fetchFn: HookFetch, prompt: str
   return reply.choices?.[0]?.message?.content ?? '';
 }
 
+type Store = {
+  get: (key: string) => Promise<unknown>;
+  set: (key: string, value: unknown) => Promise<void>;
+  delete: (key: string) => Promise<void>;
+  keys: () => Promise<string[]>;
+};
+
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'slack-ping']);
 const MAX_SESSIONS = 30;
+const MAX_NOTE_CHARS = 20_000;
 
 /**
  * Drops the engine's `handle` so each kept message is written as a fresh
@@ -420,21 +429,35 @@ export const register: Register = (on: On, options: PluginOptions) => {
   const configured = resolveHookConfig(options);
   let compacting = false;
 
+  // Reads and writes of the noted prompts take turns; prompts can overlap each other and a compaction.
+  let storing: Promise<unknown> = Promise.resolve();
+  const updateNotes = ($: { store: Store }, key: string, change: (notes: MidTurnPrompt[]) => MidTurnPrompt[]) => {
+    const run = storing.then(async () => {
+      const notes = change(((await $.store.get(key)) as MidTurnPrompt[] | undefined) ?? []);
+      if (notes.length === 0) return $.store.delete(key);
+      const others = (await $.store.keys()).filter((k) => k.startsWith('midturn:') && k !== key);
+      for (const old of others.slice(0, Math.max(0, others.length - MAX_SESSIONS))) await $.store.delete(old);
+      return $.store.set(key, notes);
+    });
+    storing = run.catch(() => undefined);
+    return run;
+  };
+
   // The engine leaves prompts typed mid-turn out of what a compact hook gets, so note them as they come in.
   on('prompt.submit', async ($, event, next) => {
-    if (event.turnId && HUMAN_ORIGINS.has(event.origin.kind) && event.text.trim()) {
-      try {
-        const key = `midturn:${await $.session.id()}`;
-        const after = (await $.session.messages()).flatMap((m) => m.toolUses).at(-1)?.tool_use_id;
-        const known = ((await $.store.get(key)) as MidTurnPrompt[] | undefined) ?? [];
-        await $.store.set(key, [...known, { text: event.text, ...(after ? { after } : {}) }]);
-        const keys = (await $.store.keys()).filter((k) => k.startsWith('midturn:'));
-        for (const old of keys.slice(0, -MAX_SESSIONS)) await $.store.delete(old);
-      } catch (error) {
-        $.ui.log(`mid-turn prompt not noted (${error instanceof Error ? error.message : String(error)})`);
-      }
+    // One the user made wait becomes a turn, and a message, of its own.
+    if (!event.turnId || event.wait || !HUMAN_ORIGINS.has(event.origin.kind)) return next(event);
+    const after = await $.session.messages().then(anchorOf, () => undefined);
+    const out = await next(event);
+    // Another hook may have blocked or redacted it.
+    if (after && out.drop === undefined && out.text.trim()) {
+      const note = { text: cut(out.text, 0, MAX_NOTE_CHARS), after };
+      await $.session
+        .id()
+        .then((id) => updateNotes($, `midturn:${id}`, (notes) => [...notes, note]))
+        .catch((error) => $.ui.log(`mid-turn prompt not noted (${error instanceof Error ? error.message : String(error)})`));
     }
-    return next(event);
+    return out;
   });
 
   on('session.compact', async ($, event, next) => {
@@ -472,7 +495,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
             out.skip !== undefined ? `skipped (${out.skip})` : `done: ${out.messages?.length ?? 0} messages`
           } in ${seconds(Date.now() - started)}`,
         );
-        if (out.skip === undefined) await $.store.delete(key).catch(() => undefined);
+        if (out.skip === undefined) await updateNotes($, key, (notes) => notes.slice(noted.length)).catch(() => undefined);
         const listed = await directives;
         if (out.skip !== undefined || !out.messages || listed.length === 0) return out;
         return { ...out, messages: toSessionMessages(out.messages, placeDirectives(out.messages, listed, 0)) };
@@ -512,7 +535,8 @@ export const register: Register = (on: On, options: PluginOptions) => {
       );
       const listed = await directives;
       $.ui.log(`${tag} ${listed.length} standing instructions listed`);
-      await $.store.delete(key).catch(() => undefined);
+      // Only what went back in; a prompt typed during this compaction waits for the next one.
+      await updateNotes($, key, (notes) => notes.slice(noted.length)).catch(() => undefined);
       return { messages: withoutHandles(toSessionMessages(messages, placeDirectives(messages, listed, resolveOptions(config).preserveRecentMessages))) };
     } catch (error) {
       return fallBack(error instanceof Error ? error.message : String(error));

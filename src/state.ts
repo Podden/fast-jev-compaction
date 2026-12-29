@@ -231,12 +231,17 @@ export function replacementNote(
   ].join('\n') + ']';
 }
 
-const ANSWER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
-const REFUSAL = /user (?:doesn't|does not) want to (?:proceed|take this action)|user rejected/i;
+const REFUSAL = /^The user (?:doesn't|does not) want to (?:proceed|take this action)/;
 
-/** What the user said inside a tool result: an answer to a question, a verdict on a plan, a refused call. Empty for any other result. */
-export function userWords(tool: string, result: string): string {
-  return ANSWER_TOOLS.has(tool) || REFUSAL.test(result.slice(0, 400)) ? result : '';
+/**
+ * What the user said inside a tool result: the answers to a question, without
+ * the assistant's own question text, or the reason given with a refusal.
+ * Empty for any other result, whatever words it contains.
+ */
+export function userWords(tool: string, result: string, isError: boolean): string {
+  if (tool === 'AskUserQuestion' && !isError) return [...result.matchAll(/"="([^"]*)"/g)].map((match) => match[1]!).join(' | ');
+  if (!isError || !REFUSAL.test(result)) return '';
+  return /the user said:\s*([\s\S]*)/.exec(result)?.[1]?.trim() ?? '';
 }
 
 const HELPER_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
@@ -258,7 +263,7 @@ function helperIds(call: ToolCall): string {
 
 function noteCallLines(episode: Episode, errorChars: number): string[] {
   return episode.calls.map((call) => {
-    const said = userWords(call.tool, call.result);
+    const said = userWords(call.tool, call.result, call.isError);
     if (said) return `- ${toolName(call.tool)} ${inputLine(call.input, NOTE_INPUT_CHARS)} → the user said: ${oneLine(truncate(said, 3000))}`;
     const outcome = call.isError
       ? `error${errorChars > 0 ? `: ${oneLine(cut(call.result, 0, errorChars))}` : ''}`
