@@ -254,11 +254,12 @@ describe('compactSession', () => {
 type Handler = (...args: any[]) => Promise<unknown>;
 
 /** Registers the hook against a fake engine and returns its handlers and recorded effects. */
-function engine(percent = 80) {
+function engine(percent = 80, options: Record<string, unknown> = {}) {
   const handlers: Record<string, Handler> = {};
   register(((name: string, handler: Handler) => {
     handlers[name] = handler;
-  }) as never, { preserveRecentMessages: 1, baseUrl: 'http://decider.local/v1/systemone' });
+  }) as never, { preserveRecentMessages: 1, baseUrl: 'http://decider.local/v1/systemone', ...options });
+  const store = new Map<string, unknown>();
   const deferred: (() => void)[] = [];
   const effects = { compacts: 0, logs: [] as string[] };
   let compactResult: Promise<unknown> = Promise.resolve({});
@@ -267,7 +268,15 @@ function engine(percent = 80) {
     env: { get: async () => undefined },
     settings: { read: async () => ({}) },
     ui: { log: (text: string) => effects.logs.push(text), toast: () => {} },
+    store: {
+      get: async (key: string) => store.get(key),
+      set: async (key: string, value: unknown) => void store.set(key, value),
+      delete: async (key: string) => void store.delete(key),
+      keys: async () => [...store.keys()],
+    },
     session: {
+      id: async () => 's1',
+      messages: async () => transcript().slice(0, 2),
       usage: async () => ({ context: { percent } }),
       compact: () => {
         effects.compacts += 1;
@@ -298,6 +307,29 @@ describe('register', () => {
     expect(out.messages.length).toBeGreaterThan(0);
     expect(out.messages.every((m) => m.handle === undefined)).toBe(true);
     expect(out.messages[0]?.text).toBe('Fix the failing test.');
+  });
+
+  it('puts a prompt typed mid-turn back where it was sent and lists only quotes the user wrote', async () => {
+    const { $, next, handlers } = engine(80, { relevanceUrl: 'http://llm.local/v1/chat/completions' });
+    const jev = $.http.fetch;
+    $.http.fetch = async (url, init) => {
+      if (!url.includes('chat/completions')) return jev(url, init);
+      const content = init.body!.includes('standing instructions')
+        ? '[{"n":2,"quote":"never touch  the database"},{"n":1,"quote":"delete everything"}]'
+        : 'no scores';
+      return { status: 200, ok: true, text: JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }] }) };
+    };
+    const typed = { text: 'stop, never touch the database', turnId: 't1', origin: { kind: 'composer' } };
+    await handlers['prompt.submit']!($, typed, next);
+    await handlers['prompt.submit']!($, { ...typed, text: 'done', origin: { kind: 'task-notification' } }, next);
+    const out = (await handlers['session.compact']!($, { trigger: 'auto', messages: transcript() }, next)) as { messages: SessionMessage[] };
+    const at = out.messages.findIndex((m) => m.text === typed.text);
+    expect(at).toBeGreaterThan(0);
+    expect(at).toBeLessThan(out.messages.findIndex((m) => m.text.startsWith('b.test.ts expects 3')));
+    const all = out.messages.map((m) => m.text).join('\n');
+    expect(all).toContain('- "never touch the database"');
+    expect(all).not.toContain('delete everything');
+    expect(await $.store.keys()).toEqual([]);
   });
 
   it('leaves subagent compactions to the engine and skips precompute (#107)', async () => {

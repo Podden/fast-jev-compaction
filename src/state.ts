@@ -121,12 +121,14 @@ function inputChars(input: Record<string, unknown>): number {
  * Splits the conversation into episodes: the tool calls between one text and
  * the next. Only episodes closed by an assistant text, outside the pinned
  * messages, are returned; a run cut short by a user prompt has no finding to
- * keep instead of it.
+ * keep instead of it, so it only counts `withInterrupted`, for the relevance
+ * judge, which sees whether the prompt dropped that line of work.
  */
 export function collectEpisodes(
   messages: readonly Message[],
   calls: readonly ToolCall[],
   preserveRecentMessages: number,
+  withInterrupted = false,
 ): Episode[] {
   const byMessage = new Map<number, ToolCall[]>();
   for (const call of calls) {
@@ -141,7 +143,7 @@ export function collectEpisodes(
     const prompt = message.role === 'user' && hasText && (message.toolResults ?? []).length === 0;
     if (open && (prompt || (message.role === 'assistant' && hasText))) {
       const closed =
-        message.role === 'assistant' &&
+        (message.role === 'assistant' || withInterrupted) &&
         !isPinned(open.start, messages.length, preserveRecentMessages) &&
         !isPinned(index - 1, messages.length, preserveRecentMessages) &&
         open.calls.every((call) => call.resultIndex < index);
@@ -213,11 +215,25 @@ export function episodeEntry(
  * What stays of a replaced episode: one line per call, failed calls with the
  * head of their output so the pitfalls stay known.
  */
-export function replacementNote(episode: Episode, errorChars: number): string {
+export function replacementNote(
+  episode: Episode,
+  errorChars: number,
+  why = 'their outcome is in the next message',
+  archivedAt?: string,
+): string {
+  const where = archivedAt ? ` Full outputs: ${archivedAt} (Read it for details).` : ' Re-run a tool if the details are needed.';
   return [
-    `[fast-jev-compaction replaced ${episode.calls.length} tool call(s) here; their outcome is in the next message. Re-run a tool if the details are needed.`,
+    `[fast-jev-compaction replaced ${episode.calls.length} tool call(s) here; ${why}.${where}`,
     ...noteCallLines(episode, errorChars),
   ].join('\n') + ']';
+}
+
+const ANSWER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
+const REFUSAL = /user (?:doesn't|does not) want to (?:proceed|take this action)|user rejected/i;
+
+/** What the user said inside a tool result: an answer to a question, a verdict on a plan, a refused call. Empty for any other result. */
+export function userWords(tool: string, result: string): string {
+  return ANSWER_TOOLS.has(tool) || REFUSAL.test(result.slice(0, 400)) ? result : '';
 }
 
 const HELPER_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
@@ -239,6 +255,8 @@ function helperIds(call: ToolCall): string {
 
 function noteCallLines(episode: Episode, errorChars: number): string[] {
   return episode.calls.map((call) => {
+    const said = userWords(call.tool, call.result);
+    if (said) return `- ${toolName(call.tool)} ${inputLine(call.input, NOTE_INPUT_CHARS)} → the user said: ${oneLine(truncate(said, 3000))}`;
     const outcome = call.isError
       ? `error${errorChars > 0 ? `: ${oneLine(cut(call.result, 0, errorChars))}` : ''}`
       : `ok, ${call.resultChars} chars${helperIds(call)}`;

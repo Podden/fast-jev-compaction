@@ -9,6 +9,8 @@ import type {
 } from 'claude-code';
 
 import { compact, reductionRatio, resolveOptions } from '../src/compact.js';
+import { collectDirectives, placeDirectives, restorePrompts, type Directive, type MidTurnPrompt } from '../src/directives.js';
+import { buildRelevanceRequest } from '../src/relevance.js';
 import {
   buildCondenseRequest,
   CONDENSE_SYSTEM,
@@ -22,6 +24,7 @@ import type {
   EpisodeCondenser,
   JevAsker,
   Message,
+  RelevanceJudge,
   ToolResult,
   ToolUse,
 } from '../src/types.js';
@@ -60,6 +63,11 @@ export type HookConfig = CompactOptions & {
   condenseModel: string;
   /** A Claude model (`haiku` or a full id) that writes the fact note through the session's own client; wins over `condenseUrl`. */
   condenseClaudeModel?: string;
+  /** OpenAI-compatible chat completions URL of the LLM that judges relevance and lists the user's standing instructions. */
+  relevanceUrl?: string;
+  relevanceModel?: string;
+  /** A Claude model for the same job through the session's own client; no 30 s limit, wins over `relevanceUrl`. */
+  relevanceClaudeModel?: string;
 };
 
 /**
@@ -110,6 +118,7 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
     'condenseMinChars',
     'maxConcurrentCondense',
     'replyMinChars',
+    'relevanceThreshold',
   ] as const) {
     const value = options[key];
     if (typeof value === 'number' && Number.isFinite(value)) numbers[key] = value;
@@ -129,6 +138,10 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
   if (condenseUrl) config.condenseUrl = condenseUrl;
   const condenseClaudeModel = optionString(options, 'condenseClaudeModel');
   if (condenseClaudeModel) config.condenseClaudeModel = condenseClaudeModel;
+  for (const key of ['relevanceUrl', 'relevanceModel', 'relevanceClaudeModel'] as const) {
+    const value = optionString(options, key);
+    if (value) config[key] = value;
+  }
   const apiKey = optionString(options, 'apiKey');
   if (apiKey) config.apiKey = apiKey;
   const baseUrl = optionString(options, 'baseUrl');
@@ -239,6 +252,25 @@ export function claudeCondenser(complete: ModelComplete, model: string): Episode
   };
 }
 
+/** The LLM that sees the whole talk, or undefined when none is configured. */
+export function relevanceJudge(config: HookConfig, fetchFn: HookFetch, complete?: ModelComplete): RelevanceJudge | undefined {
+  const { relevanceClaudeModel, relevanceUrl, relevanceModel, condenseModel } = config;
+  if (relevanceClaudeModel && complete) {
+    return { judge: async (prompt) => completionText(await complete({ model: relevanceClaudeModel, prompt, maxTokens: 4000 })) };
+  }
+  if (!relevanceUrl) return undefined;
+  return {
+    async judge(prompt) {
+      const request = buildRelevanceRequest({ url: relevanceUrl, model: relevanceModel ?? condenseModel }, prompt);
+      const response = await fetchFn(request.url, request);
+      return parseCondenseResponse(response.status, response.ok, response.text);
+    },
+  };
+}
+
+const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'slack-ping']);
+const MAX_SESSIONS = 30;
+
 /**
  * Drops the engine's `handle` so each kept message is written as a fresh
  * record after the compact boundary. With handles, kept records keep their
@@ -271,10 +303,11 @@ export async function compactSession(
       : config.condenseUrl
         ? llmCondenser(fetchFn, config.condenseUrl, config.condenseModel)
         : undefined;
+  const relevance = relevanceJudge(config, fetchFn, complete);
   const result = await compact(
     messages,
     jevAsker(fetchFn, config.apiKey, config.model, config.baseUrl),
-    { ...config, ...(condenser ? { condenser } : {}), ...(archive ? { archive } : {}) },
+    { ...config, ...(condenser ? { condenser } : {}), ...(relevance ? { relevance } : {}), ...(archive ? { archive } : {}) },
   );
   return { result, messages: toSessionMessages(messages, result.messages) };
 }
@@ -389,6 +422,23 @@ export const register: Register = (on: On, options: PluginOptions) => {
   const configured = resolveHookConfig(options);
   let compacting = false;
 
+  // The engine leaves prompts typed mid-turn out of what a compact hook gets, so note them as they come in.
+  on('prompt.submit', async ($, event, next) => {
+    if (event.turnId && HUMAN_ORIGINS.has(event.origin.kind) && event.text.trim()) {
+      try {
+        const key = `midturn:${await $.session.id()}`;
+        const after = (await $.session.messages()).flatMap((m) => m.toolUses).at(-1)?.tool_use_id;
+        const known = ((await $.store.get(key)) as MidTurnPrompt[] | undefined) ?? [];
+        await $.store.set(key, [...known, { text: event.text, ...(after ? { after } : {}) }]);
+        const keys = (await $.store.keys()).filter((k) => k.startsWith('midturn:'));
+        for (const old of keys.slice(0, -MAX_SESSIONS)) await $.store.delete(old);
+      } catch (error) {
+        $.ui.log(`mid-turn prompt not noted (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    return next(event);
+  });
+
   on('session.compact', async ($, event, next) => {
     // Subagent and fork transcripts are short-lived; leave them to the engine.
     if (event.agentId) return next(event);
@@ -399,17 +449,35 @@ export const register: Register = (on: On, options: PluginOptions) => {
       return { skip: 'fast-jev-compaction does not precompute' };
     }
     $.ui.log(`${tag} start: ${event.messages.length} messages`);
+    const fetchFn: HookFetch = async (url, init) => {
+      const response = await $.http.fetch(url, init);
+      return { status: response.status, ok: response.ok, text: response.text };
+    };
+    // Losing the noted prompts must never cost the compaction itself.
+    const key = `midturn:${await $.session.id().catch(() => 'unknown')}`;
+    const noted = ((await $.store.get(key).catch(() => undefined)) as MidTurnPrompt[] | undefined) ?? [];
+    const input = toSessionMessages(event.messages, restorePrompts(event.messages, noted));
+    if (noted.length > 0) $.ui.log(`${tag} ${input.length - event.messages.length} of ${noted.length} mid-turn prompts put back`);
+    const judge = relevanceJudge(configured, fetchFn, (request) => $.model.complete(request));
+    const directives: Promise<Directive[]> = judge
+      ? collectDirectives(input, judge).catch((error) => {
+          $.ui.log(`${tag} standing instructions not listed (${error instanceof Error ? error.message : String(error)})`);
+          return [];
+        })
+      : Promise.resolve([]);
     const fallBack = async (reason: string) => {
       notify($, `${tag} fallback to built-in summary (${reason})`);
       const started = Date.now();
       try {
-        const out = await next(event);
+        const out = await next({ ...event, messages: input });
         $.ui.log(
           `${tag} built-in summary ${
             out.skip !== undefined ? `skipped (${out.skip})` : `done: ${out.messages?.length ?? 0} messages`
           } in ${seconds(Date.now() - started)}`,
         );
-        return out;
+        const listed = await directives;
+        if (out.skip !== undefined || !out.messages || listed.length === 0) return out;
+        return { ...out, messages: toSessionMessages(out.messages, placeDirectives(out.messages, listed, 0)) };
       } catch (error) {
         $.ui.log(
           `${tag} built-in summary failed in ${seconds(Date.now() - started)} (${
@@ -423,12 +491,9 @@ export const register: Register = (on: On, options: PluginOptions) => {
       const config = { ...configured, apiKey: await getApiKey($, configured) };
       const folder = `.claude/fast-jev/${new Date().toISOString().replace(/[:.]/g, '-')}`;
       const { result, messages } = await compactSession(
-        event.messages,
+        input,
         config,
-        async (url, init) => {
-          const response = await $.http.fetch(url, init);
-          return { status: response.status, ok: response.ok, text: response.text };
-        },
+        fetchFn,
         async (episode, text) => {
           // Full tool outputs stay on this machine; keep them out of git.
           await $.fs.write('.claude/fast-jev/.gitignore', '*\n');
@@ -440,6 +505,7 @@ export const register: Register = (on: On, options: PluginOptions) => {
       );
       for (const line of decisionLogLines(result)) $.ui.log(line);
       for (const line of condenseErrorLines(result)) $.ui.log(line);
+      for (const line of result.stats.relevanceErrors) $.ui.log(`${tag} ${line.slice(0, 300)}`);
       if (reductionRatio(result) < config.minReductionRatio) {
         return fallBack(`below ${percent(config.minReductionRatio)} minimum: ${summarize(result)}`);
       }
@@ -447,7 +513,10 @@ export const register: Register = (on: On, options: PluginOptions) => {
         $,
         `${tag} kept ${messages.length}/${event.messages.length} messages, no summary (${summarize(result)})`,
       );
-      return { messages: withoutHandles(messages) };
+      const listed = await directives;
+      $.ui.log(`${tag} ${listed.length} standing instructions listed`);
+      await $.store.delete(key).catch(() => undefined);
+      return { messages: withoutHandles(toSessionMessages(messages, placeDirectives(messages, listed, resolveOptions(config).preserveRecentMessages))) };
     } catch (error) {
       return fallBack(error instanceof Error ? error.message : String(error));
     }

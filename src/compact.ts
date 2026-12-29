@@ -27,6 +27,8 @@ import type {
   ResolvedCompactOptions,
 } from './types.js';
 
+import { judgeRelevance } from './relevance.js';
+
 export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   goal: '',
   keepThreshold: 0.5,
@@ -39,6 +41,8 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   maxConcurrentCondense: 4,
   condenseMinGrounded: 0.3,
   replyMinChars: 2000,
+  relevanceThreshold: 0.5,
+  relevanceMaxChars: 300_000,
 };
 
 /** Tokens the request envelope (`model`, key names) adds around state and questions. */
@@ -80,6 +84,8 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
     condenseMinChars: Math.max(0, finite(options.condenseMinChars, DEFAULT_OPTIONS.condenseMinChars)),
     condenseMinGrounded: finite(options.condenseMinGrounded, DEFAULT_OPTIONS.condenseMinGrounded),
     replyMinChars: Math.max(0, finite(options.replyMinChars, DEFAULT_OPTIONS.replyMinChars)),
+    relevanceThreshold: finite(options.relevanceThreshold, DEFAULT_OPTIONS.relevanceThreshold),
+    relevanceMaxChars: finite(options.relevanceMaxChars, DEFAULT_OPTIONS.relevanceMaxChars),
     maxConcurrentCondense: Math.max(
       0,
       Math.floor(finite(options.maxConcurrentCondense, DEFAULT_OPTIONS.maxConcurrentCondense)),
@@ -242,7 +248,7 @@ export async function compact(
   const started = Date.now();
   const resolved = resolveOptions(options);
   const calls = collectToolCalls(messages, resolved.preserveRecentMessages);
-  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages);
+  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages, options.relevance !== undefined);
   const charsBefore = messages.reduce((sum, message) => sum + messageChars(message), 0);
 
   const goal = resolved.goal || goalFromMessages(messages);
@@ -254,7 +260,14 @@ export async function compact(
     if (item) sized.push(item);
   }
   const deciderStarted = Date.now();
+  const { scores, errors: relevanceErrors } = options.relevance
+    ? await judgeRelevance(messages, calls, sized.map((item) => item.episode), options.relevance, resolved.relevanceMaxChars)
+    : { scores: new Map<string, number>(), errors: [] };
   const answered = await mapLimited(sized, resolved.maxConcurrentRequests, async (item) => {
+    const score = scores.get(item.episode.id);
+    if (score !== undefined) return score;
+    // Without a relevance score an interrupted run has no text that could state its outcome.
+    if (messages[item.episode.end]?.role === 'user') return 1;
     const state: EpisodeState = { context: STATE_CONTEXT, goal, episodes: [item.entry] };
     const { answers } = await asker.ask(state, questionFor(item.episode));
     return 1 - noulAnswer(answers, `outcome_${item.episode.id}`);
@@ -263,12 +276,14 @@ export async function compact(
 
   const decisions: EpisodeDecision[] = sized.map(({ episode }, index) => {
     const keep = answered[index]!;
+    const judged = scores.has(episode.id);
     return {
       id: episode.id,
       calls: episode.calls.length,
       chars: episode.chars,
       keep,
-      action: keep >= resolved.keepThreshold ? 'keep' : 'replace',
+      judgedBy: judged ? 'relevance' : 'jev',
+      action: keep >= (judged ? resolved.relevanceThreshold : resolved.keepThreshold) ? 'keep' : 'replace',
     };
   });
   const condenseStarted = Date.now();
@@ -314,6 +329,16 @@ export async function compact(
   }
   const condenseMs = condenser ? Date.now() - condenseStarted : 0;
 
+  // Archived, a wrong verdict costs a Read instead of the outputs.
+  await Promise.all(
+    decisions.filter((d) => d.action === 'replace').map(async (d) => {
+      const episode = episodes.find((e) => e.id === d.id)!;
+      const archivedAt = await archive?.(episode, episodeText(episode)).catch(() => undefined);
+      const why = d.judgedBy === 'relevance' ? 'the messages state what matters, or the work moved on' : undefined;
+      notes.set(d.id, replacementNote(episode, resolved.truncateHeadChars, why, archivedAt));
+    }),
+  );
+
   const replacedIds = new Set(decisions.filter((d) => d.action !== 'keep').map((d) => d.id));
   const replaced = episodes.filter((episode) => replacedIds.has(episode.id));
   // Last, so that Jev and the condenser still saw the full texts.
@@ -328,9 +353,11 @@ export async function compact(
       charsBefore,
       charsAfter: kept.reduce((sum, message) => sum + messageChars(message), 0),
       episodes: episodes.length,
-      replaced: replaced.length - notes.size,
-      kept: decisions.length - replaced.length + notes.size,
-      condensed: notes.size,
+      replaced: decisions.filter((d) => d.action === 'replace').length,
+      kept: decisions.filter((d) => d.action !== 'replace').length,
+      condensed: decisions.filter((d) => d.action === 'condense').length,
+      relevant: scores.size,
+      relevanceErrors,
       condenseFailed,
       condenseMs,
       deciderMs,
@@ -339,7 +366,7 @@ export async function compact(
       repliesAbridged: texts.repliesAbridged,
       notesShrunk: texts.notesShrunk,
       stateTokens: Math.max(0, ...sized.map((item) => baseTokens + item.entryTokens)),
-      requests: sized.length,
+      requests: sized.filter(({ episode }) => !scores.has(episode.id)).length,
       ms: Date.now() - started,
     },
   };

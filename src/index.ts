@@ -6,3 +6,5 @@ export * from './text.js';
 export * from './compact.js';
 export * from './messages.js';
 export * from './condense.js';
+export * from './relevance.js';
+export * from './directives.js';
