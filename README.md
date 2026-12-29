@@ -139,7 +139,8 @@ each fetch after 30 s, and a queued request spends its wait inside that limit.
 | `condenseMinChars` | `4000` | Smallest kept episode (tool input and output chars) handed to the condenser |
 | `maxConcurrentCondense` | `4` | Condenser calls in flight at once; `0` for no limit |
 | `condenseMinGrounded` | `0.3` | Smallest share of a note's identifiers found in the episode; below, or without `- ` fact lines, the note is dropped and the episode kept |
-| `archive` | none | `(episode, text) => Promise<path>`: stores a condensed episode's full outputs; the note points there |
+| `archive` | none | `(episode, text) => Promise<path>`: stores a condensed episode's full outputs or an abridged reply's full text; the note points there |
+| `replyMinChars` | `2000` | Older assistant replies this long keep only opening and closing (needs `archive`; `0` is off) |
 
 `result.stats` reports message and character counts before and after, how
 many episodes were found, replaced, kept and skipped, the calls removed, the

@@ -109,6 +109,7 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
     'maxConcurrentRequests',
     'condenseMinChars',
     'maxConcurrentCondense',
+    'replyMinChars',
   ] as const) {
     const value = options[key];
     if (typeof value === 'number' && Number.isFinite(value)) numbers[key] = value;
@@ -273,7 +274,7 @@ export async function compactSession(
   const result = await compact(
     messages,
     jevAsker(fetchFn, config.apiKey, config.model, config.baseUrl),
-    { ...config, ...(condenser ? { condenser, archive } : {}) },
+    { ...config, ...(condenser ? { condenser } : {}), ...(archive ? { archive } : {}) },
   );
   return { result, messages: toSessionMessages(messages, result.messages) };
 }
@@ -295,6 +296,8 @@ export function summarize(result: CompactResult): string {
           stats.condenseFailed > 0 ? `, ${stats.condenseFailed} condense failed` : ''
         } in ${seconds(stats.condenseMs)}`
       : '',
+    stats.repliesAbridged > 0 ? `${stats.repliesAbridged} long replies abridged` : '',
+    stats.notesShrunk > 0 ? `${stats.notesShrunk} old notes shortened` : '',
     stats.skipped > 0 ? `${stats.skipped} too small` : '',
   ].filter(Boolean);
   return `${percent(reductionRatio(result))} reduction; ${parts.join(', ')}; state up to ~${

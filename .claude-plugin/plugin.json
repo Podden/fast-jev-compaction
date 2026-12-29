@@ -1,6 +1,6 @@
 {
   "name": "fast-jev-compaction",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Verbatim Jev-guided compaction for Claude Code sessions: search runs whose outcome is already written down shrink to one line per call.",
   "license": "MIT",
   "userConfig": {
@@ -93,6 +93,12 @@
       "title": "Minimum characters to condense",
       "description": "Smallest kept episode (tool input and output characters) handed to the condenser.",
       "default": 4000
+    },
+    "replyMinChars": {
+      "type": "number",
+      "title": "Minimum characters to abridge a reply",
+      "description": "Older assistant replies this long keep only their opening and closing; the full text is stored under .claude/fast-jev. 0 turns it off.",
+      "default": 2000
     },
     "maxConcurrentCondense": {
       "type": "number",

@@ -12,6 +12,7 @@ import {
   replacementNote,
   STATE_CONTEXT,
 } from './state.js';
+import { compactTexts } from './text.js';
 import type {
   CompactOptions,
   CompactResult,
@@ -37,6 +38,7 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   condenseMinChars: 4000,
   maxConcurrentCondense: 4,
   condenseMinGrounded: 0.3,
+  replyMinChars: 2000,
 };
 
 /** Tokens the request envelope (`model`, key names) adds around state and questions. */
@@ -77,6 +79,7 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
     ),
     condenseMinChars: Math.max(0, finite(options.condenseMinChars, DEFAULT_OPTIONS.condenseMinChars)),
     condenseMinGrounded: finite(options.condenseMinGrounded, DEFAULT_OPTIONS.condenseMinGrounded),
+    replyMinChars: Math.max(0, finite(options.replyMinChars, DEFAULT_OPTIONS.replyMinChars)),
     maxConcurrentCondense: Math.max(
       0,
       Math.floor(finite(options.maxConcurrentCondense, DEFAULT_OPTIONS.maxConcurrentCondense)),
@@ -313,7 +316,9 @@ export async function compact(
 
   const replacedIds = new Set(decisions.filter((d) => d.action !== 'keep').map((d) => d.id));
   const replaced = episodes.filter((episode) => replacedIds.has(episode.id));
-  const kept = applyEpisodes(messages, replaced, resolved.truncateHeadChars, notes);
+  // Last, so that Jev and the condenser still saw the full texts.
+  const texts = await compactTexts(messages, { ...resolved, ...(archive ? { archive } : {}) });
+  const kept = applyEpisodes(texts.messages, replaced, resolved.truncateHeadChars, notes);
   return {
     messages: kept,
     decisions,
@@ -331,6 +336,8 @@ export async function compact(
       deciderMs,
       skipped: episodes.length - decisions.length,
       callsRemoved: replaced.reduce((sum, episode) => sum + episode.calls.length, 0),
+      repliesAbridged: texts.repliesAbridged,
+      notesShrunk: texts.notesShrunk,
       stateTokens: Math.max(0, ...sized.map((item) => baseTokens + item.entryTokens)),
       requests: sized.length,
       ms: Date.now() - started,

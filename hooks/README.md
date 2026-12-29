@@ -61,6 +61,7 @@ The plugin declares these `userConfig` values in
 | `condenseClaudeModel` | empty (`condenseUrl` decides) |
 | `condenseMinChars` | `4000` |
 | `maxConcurrentCondense` | `4` |
+| `replyMinChars` | `2000` (`0` is off) |
 
 The TypeSafe key can be supplied as the sensitive `apiKey` plugin option or
 through `TYPESAFE_API_KEY`. The environment variable is the recommended

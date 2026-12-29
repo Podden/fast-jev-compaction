@@ -147,12 +147,15 @@ export interface CompactOptions {
    * occur in the episode; a note below keeps the episode. Default 0.3.
    */
   condenseMinGrounded?: number;
+  /** Older assistant replies this long keep only opening and closing; needs `archive`. 0 turns it off. Default 2000. */
+  replyMinChars?: number;
   /**
-   * Stores a condensed episode's full calls and outputs and resolves where
+   * Stores a condensed episode's full calls and outputs, or the full text of an
+   * abridged reply (id `reply-N`), and resolves where
    * (a file path), so the note can point there. Optional; a rejection drops
-   * the pointer, not the note.
+   * the pointer, not the note; a reply without a stored copy stays whole.
    */
-  archive?: (episode: Episode, text: string) => Promise<string>;
+  archive?: (episode: Pick<Episode, 'id'>, text: string) => Promise<string>;
 }
 
 export interface ResolvedCompactOptions {
@@ -166,6 +169,7 @@ export interface ResolvedCompactOptions {
   condenseMinChars: number;
   maxConcurrentCondense: number;
   condenseMinGrounded: number;
+  replyMinChars: number;
 }
 
 export interface CompactResult {
@@ -193,6 +197,10 @@ export interface CompactResult {
     /** Episodes left alone without asking: too small, or too big for one request. */
     skipped: number;
     callsRemoved: number;
+    /** Long replies cut to opening and closing. */
+    repliesAbridged: number;
+    /** Messages whose notes from earlier compactions got shorter. */
+    notesShrunk: number;
     /** Largest state of any request. */
     stateTokens: number;
     requests: number;
