@@ -6,6 +6,7 @@ import {
   episodeEntry,
   episodeText,
   groundedShare,
+  isToolNotice,
   estimateTokens,
   goalFromMessages,
   replacementNote,
@@ -177,6 +178,8 @@ export function applyEpisodes(
   );
   const kept: Message[] = [];
   messages.forEach((message, index) => {
+    const notice = isToolNotice(message);
+    if (notice && message.toolUses.length === 0 && !message.toolResults?.length) return;
     const note = notes.get(index);
     const toolUses = message.toolUses.filter((tool) => !removed.has(tool.tool_use_id));
     const toolResults = (message.toolResults ?? []).filter(
@@ -190,7 +193,7 @@ export function applyEpisodes(
       kept.push(message);
       return;
     }
-    const text = note ? (message.text.trim().length > 0 ? `${message.text}\n\n${note}` : note) : message.text;
+    const text = note ? (message.text.trim().length > 0 ? `${message.text}\n\n${note}` : note) : notice && toolResults.length === 0 ? '' : message.text;
     if (text.trim().length === 0 && toolUses.length === 0 && toolResults.length === 0) return;
     const rebuilt: Message = { role: message.role, text, toolUses };
     if (toolResults.length > 0) rebuilt.toolResults = toolResults;

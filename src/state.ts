@@ -101,6 +101,14 @@ export function collectToolCalls(
   return calls;
 }
 
+/**
+ * Claude Code writes this text beside a ToolSearch result; nobody typed it. Left
+ * alone in a rebuilt message it would show up as something the user said.
+ */
+export function isToolNotice(message: Message): boolean {
+  return message.role === 'user' && message.text.trim() === 'Tool loaded.';
+}
+
 function inputChars(input: Record<string, unknown>): number {
   try {
     return JSON.stringify(input).length;
@@ -129,7 +137,7 @@ export function collectEpisodes(
   const episodes: Episode[] = [];
   let open: { start: number; calls: ToolCall[] } | undefined;
   messages.forEach((message, index) => {
-    const hasText = message.text.trim().length > 0;
+    const hasText = message.text.trim().length > 0 && !isToolNotice(message);
     const prompt = message.role === 'user' && hasText && (message.toolResults ?? []).length === 0;
     if (open && (prompt || (message.role === 'assistant' && hasText))) {
       const closed =
@@ -212,11 +220,28 @@ export function replacementNote(episode: Episode, errorChars: number): string {
   ].join('\n') + ']';
 }
 
+const HELPER_TOOLS = new Set(['Agent', 'Task', 'Workflow']);
+const HELPER_ID = /(?:^|\. )(agentId|agent_id|name|Task ID|Run ID): ([\w-]+)/gm;
+
+/**
+ * Ids a helper agent or workflow is messaged, stopped or resumed by. They only
+ * occur in the result, so they have to outlive it. The last match per label
+ * counts: the harness appends its own line after the helper's report.
+ */
+function helperIds(call: ToolCall): string {
+  if (!HELPER_TOOLS.has(call.tool)) return '';
+  const ids = new Map<string, string>();
+  for (const [, label, id] of call.result.matchAll(HELPER_ID)) ids.set(label!, id!);
+  // A report may hold any `name:` line; only the one of a spawned agent is an address.
+  if (!ids.has('agent_id')) ids.delete('name');
+  return [...ids].map(([label, id]) => `, ${label}: ${id}`).join('');
+}
+
 function noteCallLines(episode: Episode, errorChars: number): string[] {
   return episode.calls.map((call) => {
     const outcome = call.isError
       ? `error${errorChars > 0 ? `: ${oneLine(cut(call.result, 0, errorChars))}` : ''}`
-      : `ok, ${call.resultChars} chars`;
+      : `ok, ${call.resultChars} chars${helperIds(call)}`;
     return `- ${toolName(call.tool)} ${inputLine(call.input, NOTE_INPUT_CHARS)} → ${outcome}`;
   });
 }
@@ -262,6 +287,7 @@ export function goalFromMessages(messages: readonly Message[]): string {
       (message) =>
         message.role === 'user' &&
         message.text.trim().length > 0 &&
+        !isToolNotice(message) &&
         (message.toolResults ?? []).length === 0,
     )
     .slice(-3)

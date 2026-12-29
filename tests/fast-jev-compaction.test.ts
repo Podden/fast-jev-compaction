@@ -168,6 +168,37 @@ describe('episodes', () => {
     expect(replacementNote(e2!, 0)).toMatch(/- Bash command=npm test → error\]$/);
   });
 
+  it('keeps the ids of helper agents and workflows in the note', () => {
+    const line = (tool: string, text: string) => {
+      const messages = [message('user', 'go'), call('h', tool, {}, text), result('h', text), message('assistant', 'started')];
+      const [episode] = collectEpisodes(messages, collectToolCalls(messages, 0), 0);
+      return replacementNote(episode!, 0).split('\n')[1]!.replace(/^.*chars|\]$/g, '');
+    };
+    expect(line('Agent', "name: not an address\nagentId: quoted1\nreport\nagentId: a6ae76 (use SendMessage with to: 'a6ae76')")).toBe(', agentId: a6ae76');
+    expect(line('Agent', 'Spawned successfully.\nagent_id: mem-ff5c\nname: mem\nrunning')).toBe(', agent_id: mem-ff5c, name: mem');
+    expect(line('Workflow', 'Workflow launched in background. Task ID: w729\nSummary: x\nRun ID: wf_f34f-5f2\n')).toBe(', Task ID: w729, Run ID: wf_f34f-5f2');
+    expect(line('Bash', 'agentId: a6ae76')).toBe('');
+  });
+
+  it('never leaves the ToolSearch notice as a user message', () => {
+    const notice = message('user', 'Tool loaded.', { toolResults: [{ tool_use_id: 's', text: 'ok' }] });
+    const messages = [
+      message('user', 'go'),
+      call('s', 'ToolSearch', {}, 'ok'),
+      notice,
+      message('user', 'Tool loaded.'),
+      message('assistant', 'loaded'),
+      message('user', 'Tool loaded. Why do I see this?'),
+    ];
+    const episodes = collectEpisodes(messages, collectToolCalls(messages, 0), 0);
+    expect(episodes).toHaveLength(1);
+    expect(applyEpisodes(messages, episodes, 0).filter((m) => m.role === 'user').map((m) => m.text)).toEqual([
+      'go',
+      'Tool loaded. Why do I see this?',
+    ]);
+    expect(applyEpisodes(messages, [], 0)[2]).toBe(notice);
+  });
+
   it('removes the calls of replaced episodes and keeps every text verbatim', () => {
     const messages = transcript();
     messages[4]!.text = 'Now b.ts.';
