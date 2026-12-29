@@ -105,6 +105,36 @@
       "title": "Maximum concurrent condenser calls",
       "description": "Condenser calls in flight at once; vLLM batches them, so 12 keeps a compaction near 25 s on cave2. 0 for no limit.",
       "default": 4
+    },
+    "deciderRelevance": {
+      "type": "boolean",
+      "title": "Decider judges relevance",
+      "description": "Ask the decider whether the rest of the session still needs a run (superseded, finished, dropped?) instead of only whether its result was stated. Turn on only with a model that can judge this, e.g. d3 4B; d1-2B cannot.",
+      "default": false
+    },
+    "relevanceThreshold": {
+      "type": "number",
+      "title": "Relevance threshold",
+      "description": "Runs scoring below this (0 to 1) are replaced by one line per call; their outputs stay archived.",
+      "default": 0.2
+    },
+    "relevanceClaudeModel": {
+      "type": "string",
+      "title": "Claude judge model",
+      "description": "Claude model that judges relevance with the whole talk in view and lists the user's standing instructions, through the session's own client. No 30 s limit; billed to the Claude account. Empty: relevanceUrl decides.",
+      "default": ""
+    },
+    "relevanceUrl": {
+      "type": "string",
+      "title": "Judge URL",
+      "description": "OpenAI-compatible chat completions URL for the same job. Requests over 30 s are aborted by Claude Code. Empty: off.",
+      "default": ""
+    },
+    "relevanceModel": {
+      "type": "string",
+      "title": "Judge model",
+      "description": "Model name sent to relevanceUrl. Empty: the condenser model.",
+      "default": ""
     }
   }
 }

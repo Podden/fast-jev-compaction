@@ -27,7 +27,7 @@ import type {
   ResolvedCompactOptions,
 } from './types.js';
 
-import { judgeRelevance } from './relevance.js';
+import { judgeRelevance, relevanceState, RELEVANCE_QUESTION } from './relevance.js';
 
 export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   goal: '',
@@ -41,7 +41,8 @@ export const DEFAULT_OPTIONS: ResolvedCompactOptions = {
   maxConcurrentCondense: 4,
   condenseMinGrounded: 0.3,
   replyMinChars: 2000,
-  relevanceThreshold: 0.5,
+  deciderRelevance: false,
+  relevanceThreshold: 0.2,
   relevanceMaxChars: 300_000,
 };
 
@@ -84,6 +85,7 @@ export function resolveOptions(options: CompactOptions = {}): ResolvedCompactOpt
     condenseMinChars: Math.max(0, finite(options.condenseMinChars, DEFAULT_OPTIONS.condenseMinChars)),
     condenseMinGrounded: finite(options.condenseMinGrounded, DEFAULT_OPTIONS.condenseMinGrounded),
     replyMinChars: Math.max(0, finite(options.replyMinChars, DEFAULT_OPTIONS.replyMinChars)),
+    deciderRelevance: options.deciderRelevance ?? DEFAULT_OPTIONS.deciderRelevance,
     relevanceThreshold: finite(options.relevanceThreshold, DEFAULT_OPTIONS.relevanceThreshold),
     relevanceMaxChars: finite(options.relevanceMaxChars, DEFAULT_OPTIONS.relevanceMaxChars),
     maxConcurrentCondense: Math.max(
@@ -248,7 +250,7 @@ export async function compact(
   const started = Date.now();
   const resolved = resolveOptions(options);
   const calls = collectToolCalls(messages, resolved.preserveRecentMessages);
-  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages, options.relevance !== undefined);
+  const episodes = collectEpisodes(messages, calls, resolved.preserveRecentMessages, options.relevance !== undefined || resolved.deciderRelevance);
   const charsBefore = messages.reduce((sum, message) => sum + messageChars(message), 0);
 
   const goal = resolved.goal || goalFromMessages(messages);
@@ -266,6 +268,10 @@ export async function compact(
   const answered = await mapLimited(sized, resolved.maxConcurrentRequests, async (item) => {
     const score = scores.get(item.episode.id);
     if (score !== undefined) return score;
+    if (resolved.deciderRelevance) {
+      const { answers } = await asker.ask(relevanceState(messages, item.episode, goal), { needed: RELEVANCE_QUESTION });
+      return noulAnswer(answers, 'needed');
+    }
     // Without a relevance score an interrupted run has no text that could state its outcome.
     if (messages[item.episode.end]?.role === 'user') return 1;
     const state: EpisodeState = { context: STATE_CONTEXT, goal, episodes: [item.entry] };
@@ -276,7 +282,7 @@ export async function compact(
 
   const decisions: EpisodeDecision[] = sized.map(({ episode }, index) => {
     const keep = answered[index]!;
-    const judged = scores.has(episode.id);
+    const judged = scores.has(episode.id) || resolved.deciderRelevance;
     return {
       id: episode.id,
       calls: episode.calls.length,

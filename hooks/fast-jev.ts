@@ -142,6 +142,7 @@ export function resolveHookConfig(options: PluginOptions): HookConfig {
     const value = optionString(options, key);
     if (value) config[key] = value;
   }
+  if (options.deciderRelevance === true) config.deciderRelevance = true;
   const apiKey = optionString(options, 'apiKey');
   if (apiKey) config.apiKey = apiKey;
   const baseUrl = optionString(options, 'baseUrl');

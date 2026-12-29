@@ -144,7 +144,9 @@ export interface CompactOptions {
   maxConcurrentRequests?: number;
   /** Judges with the whole talk in view what the rest of the session still needs; replaces Jev's question where it answers. */
   relevance?: RelevanceJudge;
-  /** Minimum relevance (0 to 1) for an episode to be kept or condensed. Default 0.5. */
+  /** Ask the decider itself whether the rest of the session still needs a run, where `relevance` gives no score. Needs a model that can (d3 4B; d1-2B cannot). Default false. */
+  deciderRelevance?: boolean;
+  /** Minimum relevance (0 to 1) for an episode to be kept or condensed. Default 0.2. */
   relevanceThreshold?: number;
   /** Characters of talk shown to the relevance judge at most. Default 300000. */
   relevanceMaxChars?: number;
@@ -182,6 +184,7 @@ export interface ResolvedCompactOptions {
   maxConcurrentCondense: number;
   condenseMinGrounded: number;
   replyMinChars: number;
+  deciderRelevance: boolean;
   relevanceThreshold: number;
   relevanceMaxChars: number;
 }
